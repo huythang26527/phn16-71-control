@@ -1,22 +1,24 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::boot_logo;
+use crate::boot_logo_store;
 use crate::config::AppConfig;
 use crate::events::{parse_apge_event, HardwareEvent};
 use crate::hardware::{
     FanBehavior, FanState, GpuMode, HardwareSnapshot, KbLightingState, OperationMode,
-    PredatorController,
+    PredatorController, KB_DEFAULT_SPEED, KB_SPEED_LEVELS,
 };
 use crate::wmi::WmiClient;
 
 pub const WM_APP_STATE_UPDATED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
-#[derive(Debug, Clone)]
 pub enum WorkerCmd {
     RefreshAll,
     RefreshRpm,
@@ -28,9 +30,12 @@ pub enum WorkerCmd {
     SetFanMax,
     SetFanCustom { cpu: Option<u8>, gpu: Option<u8> },
     SetKbLighting(KbLightingState),
+    SetKbSpeed(u8),
     SetBatteryLimit(bool),
     SetUsbCharging { enable: bool, cutoff_pct: Option<u8> },
     SetBootSound(bool),
+    SetBootLogo(PathBuf),
+    RestoreDefaultBootLogo,
     SetKbBacklight30s(bool),
     SetStickyKeys(bool),
     SetGpuMode(GpuMode),
@@ -166,7 +171,7 @@ fn sleep_interruptible(stop: &AtomicBool, total_ms: u64, step_ms: u64) -> bool {
 }
 
 fn connect_with_retry(
-    rx: &mpsc::Receiver<WorkerCmd>,
+    stop_flag: &AtomicBool,
     state: &Arc<Mutex<UiSnapshot>>,
     hwnd_raw: isize,
 ) -> Option<PredatorController> {
@@ -192,16 +197,40 @@ fn connect_with_retry(
                     );
                 }
                 post_state_updated(hwnd_raw);
-                match rx.recv_timeout(Duration::from_millis(1500)) {
-                    Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return None;
-                    }
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Keep queued commands intact until the worker can dispatch them.
+                if !sleep_interruptible(stop_flag, 1500, 150) {
+                    return None;
                 }
             }
         }
     }
     None
+}
+
+fn report_boot_logo_result(
+    result: windows::core::Result<()>,
+    success_message: &str,
+    state: &Mutex<UiSnapshot>,
+    hwnd_raw: isize,
+) {
+    if let Ok(mut s) = state.lock() {
+        match result {
+            Ok(()) => {
+                s.status_text = success_message.to_string();
+                s.last_error = None;
+            }
+            Err(err) => {
+                let message = if is_access_denied_err(&err) {
+                    "Run as Administrator to change the boot logo".to_string()
+                } else {
+                    format!("{err}")
+                };
+                s.status_text = message.clone();
+                s.last_error = Some(message);
+            }
+        }
+    }
+    post_state_updated(hwnd_raw);
 }
 
 fn fan_matches_config(fan: &FanState, cfg: &AppConfig, target_fan: FanBehavior) -> bool {
@@ -256,12 +285,17 @@ fn apply_saved_profile(
             let target_br = cfg.kb_brightness.min(100);
             let matches = cur_kb.brightness == target_br
                 && cur_kb.effect == eff
-                && (!eff.uses_color() || target_br == 0 || cur_kb.color == target_col);
+                && (!eff.uses_color() || target_br == 0 || cur_kb.color == target_col)
+                && (!eff.uses_speed() || cfg.kb_speed.is_none_or(|speed| speed == cur_kb.speed));
             if !matches {
                 let target_kb = KbLightingState {
                     effect: eff,
                     brightness: target_br,
                     color: target_col,
+                    speed: cfg
+                        .kb_speed
+                        .or(cur_kb.animation_speed())
+                        .unwrap_or(KB_DEFAULT_SPEED),
                     ..cur_kb
                 };
                 if c.set_kb_lighting(target_kb).is_ok() {
@@ -346,7 +380,7 @@ fn run_worker_loop(
     mut cfg: AppConfig,
     hwnd_raw: isize,
 ) {
-    let mut ctrl = connect_with_retry(&rx, &state, hwnd_raw);
+    let mut ctrl = connect_with_retry(&stop_flag, &state, hwnd_raw);
 
     if let Some(ref c) = ctrl {
         match c.read_snapshot() {
@@ -389,6 +423,28 @@ fn run_worker_loop(
         if matches!(cmd, WorkerCmd::Shutdown) || stop_flag.load(Ordering::Relaxed) {
             break;
         }
+
+        let cmd = match cmd {
+            WorkerCmd::SetBootLogo(path) => {
+                report_boot_logo_result(
+                    boot_logo::read_image(&path).and_then(boot_logo_store::install),
+                    "Boot logo set. Restart required.",
+                    &state,
+                    hwnd_raw,
+                );
+                continue;
+            }
+            WorkerCmd::RestoreDefaultBootLogo => {
+                report_boot_logo_result(
+                    boot_logo_store::restore_default(),
+                    "Default logo restored. Restart required.",
+                    &state,
+                    hwnd_raw,
+                );
+                continue;
+            }
+            cmd => cmd,
+        };
 
         // Local-only config updates don't require WMI connection
         match &cmd {
@@ -453,7 +509,7 @@ fn run_worker_loop(
         let result: Result<(Option<HardwareSnapshot>, Option<String>), String> = match cmd {
             WorkerCmd::RefreshAll => c
                 .read_snapshot()
-                .map(|snap| (Some(snap), Some("Status updated".to_string())))
+                .map(|snap| (Some(snap), Some(String::new())))
                 .map_err(|e| map_wmi_err(e, &mut drop_conn)),
             WorkerCmd::RefreshRpm => {
                 refresh_light(c, &state).map_err(|e| map_wmi_err(e, &mut drop_conn))
@@ -524,26 +580,50 @@ fn run_worker_loop(
                     (Some(snap), Some(msg))
                 })
                 .map_err(|e| map_wmi_err(e, &mut drop_conn)),
-            WorkerCmd::SetKbLighting(kb) => c
-                .set_kb_lighting(kb)
-                .and_then(|()| c.read_snapshot())
-                .map(|snap| {
+            WorkerCmd::SetKbLighting(_) | WorkerCmd::SetKbSpeed(_) => {
+                (|| -> windows::core::Result<_> {
+                    let current = c.get_kb_lighting()?;
+                    let (mut kb, requested_speed) = match cmd {
+                        WorkerCmd::SetKbLighting(kb) => (kb, None),
+                        WorkerCmd::SetKbSpeed(speed) => {
+                            if !current.effect.uses_speed() || !KB_SPEED_LEVELS.contains(&speed) {
+                                return Err(windows::core::Error::new(
+                                    E_INVALIDARG,
+                                    "Select a speed from 1 to 9 for a keyboard effect with adjustable speed",
+                                ));
+                            }
+                            (current, Some(speed))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let remembered_speed = requested_speed
+                        .or(current.animation_speed())
+                        .or(cfg.kb_speed);
+                    kb.speed = remembered_speed.unwrap_or(KB_DEFAULT_SPEED);
+                    c.set_kb_lighting(kb)?;
+                    let snap = c.read_snapshot()?;
                     cfg.kb_effect = Some(kb.effect);
                     cfg.kb_brightness = kb.brightness.min(100);
-                    cfg.kb_color = Some(kb.color);
+                    if requested_speed.is_none() || kb.effect.uses_color() {
+                        cfg.kb_color = Some(kb.color);
+                    }
+                    cfg.kb_speed = kb.animation_speed().or(remembered_speed);
                     let _ = cfg.save();
-                    let msg = if kb.brightness == 0 {
+                    let msg = if let Some(speed) = requested_speed {
+                        format!("Keyboard LED speed → {speed}")
+                    } else if kb.brightness == 0 {
                         "Keyboard LED → Off".to_string()
                     } else {
                         format!(
                             "Keyboard LED → {} ({}%)",
                             kb.effect.display_name(),
-                            kb.brightness.min(100)
+                            cfg.kb_brightness
                         )
                     };
-                    (Some(snap), Some(msg))
-                })
-                .map_err(|e| map_wmi_err(e, &mut drop_conn)),
+                    Ok((Some(snap), Some(msg)))
+                })()
+                .map_err(|e| map_wmi_err(e, &mut drop_conn))
+            }
             WorkerCmd::SetBatteryLimit(en) => c
                 .set_battery_limit_80(en)
                 .and_then(|()| c.read_snapshot())
@@ -597,6 +677,8 @@ fn run_worker_loop(
                 .map_err(|e| map_wmi_err(e, &mut drop_conn)),
             WorkerCmd::SetRestoreOnStartWake(_)
             | WorkerCmd::SetAutoSwitchAcDc(_)
+            | WorkerCmd::SetBootLogo(_)
+            | WorkerCmd::RestoreDefaultBootLogo
             | WorkerCmd::Shutdown => unreachable!(),
         };
 

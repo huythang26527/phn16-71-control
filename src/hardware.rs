@@ -294,7 +294,14 @@ impl KbEffect {
     pub fn uses_color(self) -> bool {
         !matches!(self, Self::Neon | Self::Wave)
     }
+
+    pub fn uses_speed(self) -> bool {
+        !matches!(self, Self::Static | Self::Breathing)
+    }
 }
+
+pub const KB_SPEED_LEVELS: std::ops::RangeInclusive<u8> = 1..=9;
+pub const KB_DEFAULT_SPEED: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KbLightingState {
@@ -305,11 +312,17 @@ pub struct KbLightingState {
     pub color: [u8; 3],
 }
 
+impl KbLightingState {
+    pub fn animation_speed(self) -> Option<u8> {
+        (self.effect.uses_speed() && KB_SPEED_LEVELS.contains(&self.speed)).then_some(self.speed)
+    }
+}
+
 impl Default for KbLightingState {
     fn default() -> Self {
         Self {
             effect: KbEffect::Static,
-            speed: 4,
+            speed: KB_DEFAULT_SPEED,
             brightness: 100,
             direction: 2,
             color: [0, 212, 255],
@@ -659,28 +672,22 @@ impl PredatorController {
 
     pub fn set_kb_lighting(&self, state: KbLightingState) -> Result<()> {
         let brightness = state.brightness.min(100);
-        let (speed, dir, [r, g, b]) = match state.effect {
-            KbEffect::Static | KbEffect::Breathing => (0u8, 0u8, state.color),
-            KbEffect::Neon => (state.speed.clamp(1, 9), 0u8, [0, 0, 0]),
-            KbEffect::Wave => {
-                let d = if matches!(state.direction, 1 | 2) {
-                    state.direction
-                } else {
-                    2
-                };
-                (state.speed.clamp(1, 9), d, [0, 0, 0])
-            }
-            KbEffect::Shifting => {
-                let d = if matches!(state.direction, 1 | 2) {
-                    state.direction
-                } else {
-                    2
-                };
-                (state.speed.clamp(1, 9), d, state.color)
-            }
-            KbEffect::Zoom | KbEffect::Meteor | KbEffect::Twinkling => {
-                (state.speed.clamp(1, 9), 0u8, state.color)
-            }
+        let speed = if state.effect.uses_speed() {
+            state
+                .speed
+                .clamp(*KB_SPEED_LEVELS.start(), *KB_SPEED_LEVELS.end())
+        } else {
+            0
+        };
+        let dir = match (state.effect, state.direction) {
+            (KbEffect::Wave | KbEffect::Shifting, d @ (1 | 2)) => d,
+            (KbEffect::Wave | KbEffect::Shifting, _) => 2,
+            _ => 0,
+        };
+        let [r, g, b] = if state.effect.uses_color() {
+            state.color
+        } else {
+            [0, 0, 0]
         };
 
         let payload = [

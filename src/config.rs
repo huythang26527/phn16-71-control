@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::hardware::{FanBehavior, KbEffect, OperationMode};
+use crate::hardware::{FanBehavior, KbEffect, OperationMode, KB_SPEED_LEVELS};
 
 const CONFIG_FILE_NAME: &str = "predator-lite.ini";
 
@@ -16,6 +16,7 @@ pub struct AppConfig {
     pub kb_effect: Option<KbEffect>,
     pub kb_brightness: u8,
     pub kb_color: Option<[u8; 3]>,
+    pub kb_speed: Option<u8>,
     pub restore_on_start: bool,
     pub restore_on_wake: bool,
     pub auto_switch_ac_dc: bool,
@@ -33,6 +34,7 @@ impl Default for AppConfig {
             kb_effect: None,
             kb_brightness: 100,
             kb_color: None,
+            kb_speed: None,
             restore_on_start: true,
             restore_on_wake: true,
             auto_switch_ac_dc: true,
@@ -113,6 +115,13 @@ impl AppConfig {
                         cfg.kb_color = Some(rgb);
                     }
                 }
+                "kb_speed" => {
+                    if let Ok(speed) = val.parse::<u8>() {
+                        if KB_SPEED_LEVELS.contains(&speed) {
+                            cfg.kb_speed = Some(speed);
+                        }
+                    }
+                }
                 "restore_on_start" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.restore_on_start = b;
@@ -158,6 +167,9 @@ impl AppConfig {
         out.push_str(&format!("kb_brightness={}\n", self.kb_brightness.min(100)));
         if let Some([r, g, b]) = self.kb_color {
             out.push_str(&format!("kb_color={r:02X}{g:02X}{b:02X}\n"));
+        }
+        if let Some(speed) = self.kb_speed {
+            out.push_str(&format!("kb_speed={speed}\n"));
         }
         out.push_str(&format!("restore_on_start={}\n", self.restore_on_start));
         out.push_str(&format!("restore_on_wake={}\n", self.restore_on_wake));
@@ -251,6 +263,7 @@ mod tests {
             kb_effect: Some(KbEffect::Wave),
             kb_brightness: 70,
             kb_color: Some([0, 212, 255]),
+            kb_speed: Some(8),
             restore_on_start: true,
             restore_on_wake: false,
             auto_switch_ac_dc: false,
@@ -299,10 +312,12 @@ mod tests {
         assert_eq!(parsed.kb_effect, Some(KbEffect::Breathing));
         assert_eq!(parsed.kb_brightness, 100);
         assert_eq!(parsed.kb_color, Some([0xFF, 0x2E, 0x43]));
+        assert_eq!(parsed.kb_speed, None);
         assert!(parsed.has_saved_profile());
 
-        let bad = AppConfig::parse_ini("kb_effect=unknown\nkb_color=zzzzzz\n");
+        let bad = AppConfig::parse_ini("kb_effect=unknown\nkb_color=zzzzzz\nkb_speed=10\n");
         assert_eq!(bad.kb_effect, None);
         assert_eq!(bad.kb_color, None);
+        assert_eq!(bad.kb_speed, None);
     }
 }

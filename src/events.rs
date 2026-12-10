@@ -118,19 +118,39 @@ fn parse_raw_input_bytes(bytes: &[u8]) -> Option<HardwareEvent> {
         return None;
     }
 
-    let value = u32::from_le_bytes(reports[..4].try_into().ok()?);
-    match value & 0x00FF_FF00 {
-        0x00FF_8100 => Some(HardwareEvent::PredatorSenseKey),
-        0x00FF_7C00 | 0x00FF_7D00 => Some(HardwareEvent::KbBrightnessChanged),
-        0x00FF_8900 => Some(HardwareEvent::KbBacklight30sChanged(false)),
-        0x00FF_8A00 => Some(HardwareEvent::KbBacklight30sChanged(true)),
-        _ => None,
+    let mut backlight_event = None;
+    for report in reports.chunks_exact(report_size).take(report_count) {
+        let value = u32::from_le_bytes(report[..4].try_into().ok()?);
+        // A packet can carry several reports. Preserve the key press when it shares a packet.
+        let event = match value & 0x00FF_FF00 {
+            0x00FF_8100 => return Some(HardwareEvent::PredatorSenseKey),
+            0x00FF_7C00 | 0x00FF_7D00 => Some(HardwareEvent::KbBrightnessChanged),
+            0x00FF_8900 => Some(HardwareEvent::KbBacklight30sChanged(false)),
+            0x00FF_8A00 => Some(HardwareEvent::KbBacklight30sChanged(true)),
+            _ => None,
+        };
+        backlight_event = backlight_event.or(event);
     }
+    backlight_event
 }
 
 #[cfg(test)]
 mod raw_input_tests {
     use super::*;
+
+    #[test]
+    fn finds_the_predator_press_after_another_hid_report() {
+        let mut input = vec![0; offset_of!(RAWINPUT, data)];
+        input[..4].copy_from_slice(&RIM_TYPEHID.0.to_le_bytes());
+        input.extend_from_slice(&4u32.to_le_bytes());
+        input.extend_from_slice(&3u32.to_le_bytes());
+        input.extend_from_slice(&[0, 0, 0, 0, 0, 0x7c, 0xff, 0, 0, 0x81, 0xff, 0]);
+
+        assert_eq!(
+            parse_raw_input_bytes(&input),
+            Some(HardwareEvent::PredatorSenseKey)
+        );
+    }
 
     #[test]
     fn recognizes_the_predator_hid_key_only_in_complete_reports() {

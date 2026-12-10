@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod boot_logo;
+mod boot_logo_store;
 mod config;
 mod events;
 mod hardware;

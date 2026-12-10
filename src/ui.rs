@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateBitmap, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    EndPaint, FF_SWISS, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    ScreenToClient,
+    EndPaint, FF_SWISS, GetMonitorInfoW, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -40,14 +40,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, HICON, HTCLIENT,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowRect, HICON, HTCLIENT,
     ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON, IsIconic,
     IsWindowVisible, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MB_ICONQUESTION,
     MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     MSGFLT_ALLOW,
-    MessageBoxW, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_OK, MessageBoxW, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_NOSIZE, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
@@ -57,10 +59,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPED, WS_SYSMENU,
 };
 
+use crate::boot_logo::choose_image;
 use crate::config::AppConfig;
 use crate::events::{HardwareEvent, parse_raw_input, register_predator_raw_input};
 use crate::hardware::{
-    FanBehavior, GpuMode, HardwareSnapshot, KB_COLOR_PRESETS, KbEffect, OperationMode,
+    FanBehavior, GpuMode, HardwareSnapshot, KB_COLOR_PRESETS, KB_DEFAULT_SPEED, KbEffect, OperationMode,
 };
 use crate::m3_canvas::{
     COL_BATTERY_CONTAINER, COL_CARD, COL_ON_BATTERY_CONTAINER, COL_ON_PRIMARY,
@@ -82,10 +85,11 @@ const HOTKEY_TOGGLE_ID: i32 = 1;
 const TRAY_UID: u32 = 1;
 
 const WIN_W: i32 = 448;
-const WIN_H: i32 = 764;
 
 const KB_BRIGHTNESS_PRESETS: [(&str, u8); 4] =
     [("Off", 0), ("Low", 35), ("Med", 70), ("High", 100)];
+
+const KB_SPEED_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 const IDM_TRAY_TOGGLE: usize = 2001;
 const IDM_TRAY_MODE_QUIET: usize = 2010;
@@ -105,8 +109,25 @@ const IDM_TRAY_KB_WAVE: usize = 2043;
 const IDM_TRAY_KB_NEON: usize = 2044;
 const IDM_TRAY_EXIT: usize = 2099;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Performance,
+    Advanced,
+}
+
+impl Page {
+    fn height(self) -> i32 {
+        match self {
+            Self::Performance => 358,
+            Self::Advanced => 656,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitTarget {
+    Tab(Page),
     ModeSlot0,
     ModeBalanced,
     ModePerf,
@@ -119,12 +140,15 @@ enum HitTarget {
     KbEffect(KbEffect),
     KbColor(usize),
     KbBrightness(u8),
+    KbSpeed(u8),
     SettingBattery,
     SettingUsb,
     UsbCutoff(u8),
     SettingBoot,
     SettingKb30,
     SettingSticky,
+    BtnChooseBootLogo,
+    BtnRestoreBootLogo,
     GpuOptimus,
     GpuAuto,
     GpuNvidia,
@@ -132,7 +156,27 @@ enum HitTarget {
     BtnExit,
 }
 
-const FOCUS_ORDER: [HitTarget; 34] = [
+impl HitTarget {
+    fn is_on_page(self, page: Page) -> bool {
+        match self {
+            Self::Tab(_) | Self::BtnRefresh | Self::BtnExit => true,
+            Self::ModeSlot0
+            | Self::ModeBalanced
+            | Self::ModePerf
+            | Self::ModeTurbo
+            | Self::FanAuto
+            | Self::FanMax
+            | Self::FanCustom
+            | Self::SliderCpu
+            | Self::SliderGpu => page == Page::Performance,
+            _ => page == Page::Advanced,
+        }
+    }
+}
+
+const FOCUS_ORDER: &[HitTarget] = &[
+    HitTarget::Tab(Page::Performance),
+    HitTarget::Tab(Page::Advanced),
     HitTarget::ModeSlot0,
     HitTarget::ModeBalanced,
     HitTarget::ModePerf,
@@ -156,6 +200,15 @@ const FOCUS_ORDER: [HitTarget; 34] = [
     HitTarget::KbBrightness(35),
     HitTarget::KbBrightness(70),
     HitTarget::KbBrightness(100),
+    HitTarget::KbSpeed(1),
+    HitTarget::KbSpeed(2),
+    HitTarget::KbSpeed(3),
+    HitTarget::KbSpeed(4),
+    HitTarget::KbSpeed(5),
+    HitTarget::KbSpeed(6),
+    HitTarget::KbSpeed(7),
+    HitTarget::KbSpeed(8),
+    HitTarget::KbSpeed(9),
     HitTarget::SettingBattery,
     HitTarget::SettingUsb,
     HitTarget::UsbCutoff(10),
@@ -164,15 +217,21 @@ const FOCUS_ORDER: [HitTarget; 34] = [
     HitTarget::SettingBoot,
     HitTarget::SettingKb30,
     HitTarget::SettingSticky,
+    HitTarget::BtnChooseBootLogo,
+    HitTarget::BtnRestoreBootLogo,
     HitTarget::GpuOptimus,
     HitTarget::GpuAuto,
     HitTarget::GpuNvidia,
+    HitTarget::BtnRefresh,
+    HitTarget::BtnExit,
 ];
 
 struct Layout {
     dpi: i32,
     header_title: RECT,
     header_chip: RECT,
+    tab_bar: RECT,
+    tab_segs: [RECT; 2],
 
     card_perf: RECT,
     perf_title: RECT,
@@ -199,6 +258,9 @@ struct Layout {
     kb_segs: [RECT; 4],
     kb_swatches: [RECT; 6],
     kb_bright_chips: [RECT; 4],
+    kb_speed_label: RECT,
+    kb_speed_bar: RECT,
+    kb_speed_segs: [RECT; 9],
 
     card_settings: RECT,
     settings_title: RECT,
@@ -221,6 +283,11 @@ struct Layout {
     div_4: RECT,
     row_sticky: RECT,
     switch_sticky: RECT,
+    div_5: RECT,
+    boot_logo_title: RECT,
+    boot_logo_hint: RECT,
+    btn_choose_boot_logo: RECT,
+    btn_restore_boot_logo: RECT,
 
     card_gpu: RECT,
     gpu_title: RECT,
@@ -234,7 +301,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(dpi: i32) -> Self {
+    fn new(dpi: i32, page: Page) -> Self {
         let s = |v: i32| (v * dpi + 48) / 96;
         let r = |l: i32, t: i32, ri: i32, b: i32| RECT {
             left: s(l),
@@ -243,32 +310,11 @@ impl Layout {
             bottom: s(b),
         };
 
-        let make_segs4 = |left: i32, top: i32, right: i32, bottom: i32| -> [RECT; 4] {
-            let total_w = right - left;
-            let seg_w = total_w / 4;
-            [
-                r(left, top, left + seg_w, bottom),
-                r(left + seg_w, top, left + seg_w * 2, bottom),
-                r(left + seg_w * 2, top, left + seg_w * 3, bottom),
-                r(left + seg_w * 3, top, right, bottom),
-            ]
-        };
-
-        let make_segs3 = |left: i32, top: i32, right: i32, bottom: i32| -> [RECT; 3] {
-            let total_w = right - left;
-            let seg_w = total_w / 3;
-            [
-                r(left, top, left + seg_w, bottom),
-                r(left + seg_w, top, left + seg_w * 2, bottom),
-                r(left + seg_w * 2, top, right, bottom),
-            ]
-        };
-
         let make_kb_swatches = || -> [RECT; 6] {
             let mut out = [RECT::default(); 6];
             for (i, slot) in out.iter_mut().enumerate() {
                 let left = 32 + (i as i32) * 28;
-                *slot = r(left, 356, left + 24, 380);
+                *slot = r(left, 170, left + 24, 194);
             }
             out
         };
@@ -277,69 +323,80 @@ impl Layout {
             dpi,
             header_title: r(18, 10, 294, 38),
             header_chip: r(310, 12, 432, 36),
+            tab_bar: r(16, 46, 432, 80),
+            tab_segs: segments::<2>(r, 16, 46, 432, 80),
 
-            card_perf: r(16, 46, 432, 122),
-            perf_title: r(32, 54, 220, 74),
-            perf_hint: r(220, 54, 416, 74),
-            perf_bar: r(32, 78, 416, 112),
-            perf_segs: make_segs4(32, 78, 416, 112),
+            card_perf: r(16, 90, 432, 166),
+            perf_title: r(32, 98, 220, 118),
+            perf_hint: r(220, 98, 416, 118),
+            perf_bar: r(32, 122, 416, 156),
+            perf_segs: segments::<4>(r, 32, 122, 416, 156),
 
-            card_fans: r(16, 130, 432, 268),
-            fans_title: r(32, 138, 140, 158),
-            fans_rpm: r(140, 138, 416, 158),
-            fans_bar: r(32, 162, 416, 196),
-            fans_segs: make_segs3(32, 162, 416, 196),
-            cpu_label: r(32, 202, 72, 230),
-            cpu_track: r(76, 202, 362, 230),
-            cpu_pct: r(366, 202, 416, 230),
-            gpu_label: r(32, 234, 72, 262),
-            gpu_track: r(76, 234, 362, 262),
-            gpu_pct: r(366, 234, 416, 262),
+            card_fans: r(16, 174, 432, 312),
+            fans_title: r(32, 182, 140, 202),
+            fans_rpm: r(140, 182, 416, 202),
+            fans_bar: r(32, 206, 416, 240),
+            fans_segs: segments::<3>(r, 32, 206, 416, 240),
+            cpu_label: r(32, 246, 72, 274),
+            cpu_track: r(76, 246, 362, 274),
+            cpu_pct: r(366, 246, 416, 274),
+            gpu_label: r(32, 278, 72, 306),
+            gpu_track: r(76, 278, 362, 306),
+            gpu_pct: r(366, 278, 416, 306),
 
-            card_kb: r(16, 276, 432, 396),
-            kb_title: r(32, 284, 210, 304),
-            kb_hint: r(210, 284, 416, 304),
-            kb_bar: r(32, 308, 416, 342),
-            kb_segs: make_segs4(32, 308, 416, 342),
+            card_kb: r(16, 90, 432, 244),
+            kb_title: r(32, 98, 210, 118),
+            kb_hint: r(210, 98, 416, 118),
+            kb_bar: r(32, 122, 416, 156),
+            kb_segs: segments::<4>(r, 32, 122, 416, 156),
             kb_swatches: make_kb_swatches(),
             kb_bright_chips: [
-                r(212, 356, 260, 380),
-                r(264, 356, 312, 380),
-                r(316, 356, 364, 380),
-                r(368, 356, 416, 380),
+                r(212, 170, 260, 194),
+                r(264, 170, 312, 194),
+                r(316, 170, 364, 194),
+                r(368, 170, 416, 194),
             ],
 
-            card_settings: r(16, 404, 432, 638),
-            settings_title: r(32, 412, 260, 430),
-            row_battery: r(22, 432, 426, 466),
-            switch_battery: r(368, 436, 416, 462),
-            div_1: r(32, 466, 416, 467),
-            row_usb: r(22, 467, 426, 527),
-            row_usb_label: r(32, 470, 354, 496),
-            switch_usb: r(368, 471, 416, 497),
-            usb_sub_label: r(32, 500, 180, 522),
-            chip_usb_10: r(234, 500, 290, 522),
-            chip_usb_20: r(297, 500, 353, 522),
-            chip_usb_30: r(360, 500, 416, 522),
-            div_2: r(32, 527, 416, 528),
-            row_boot: r(22, 528, 426, 562),
-            switch_boot: r(368, 532, 416, 558),
-            div_3: r(32, 562, 416, 563),
-            row_kb30: r(22, 563, 426, 597),
-            switch_kb30: r(368, 567, 416, 593),
-            div_4: r(32, 597, 416, 598),
-            row_sticky: r(22, 598, 426, 632),
-            switch_sticky: r(368, 602, 416, 628),
+            kb_speed_label: r(32, 204, 136, 230),
+            kb_speed_bar: r(140, 204, 416, 230),
+            kb_speed_segs: segments::<9>(r, 140, 204, 416, 230),
 
-            card_gpu: r(16, 646, 432, 718),
-            gpu_title: r(32, 654, 200, 672),
-            gpu_hint: r(230, 654, 416, 672),
-            gpu_bar: r(32, 676, 416, 710),
-            gpu_segs: make_segs3(32, 676, 416, 710),
+            card_settings: r(16, 252, 432, 530),
+            settings_title: r(32, 260, 260, 278),
+            row_battery: r(22, 280, 426, 314),
+            switch_battery: r(368, 284, 416, 310),
+            div_1: r(32, 314, 416, 315),
+            row_usb: r(22, 315, 426, 346),
+            row_usb_label: r(32, 318, 354, 344),
+            switch_usb: r(368, 319, 416, 345),
+            usb_sub_label: r(32, 348, 180, 370),
+            chip_usb_10: r(234, 348, 290, 370),
+            chip_usb_20: r(297, 348, 353, 370),
+            chip_usb_30: r(360, 348, 416, 370),
+            div_2: r(32, 375, 416, 376),
+            row_boot: r(22, 376, 426, 410),
+            switch_boot: r(368, 380, 416, 406),
+            div_3: r(32, 410, 416, 411),
+            row_kb30: r(22, 411, 426, 445),
+            switch_kb30: r(368, 415, 416, 441),
+            div_4: r(32, 445, 416, 446),
+            row_sticky: r(22, 446, 426, 480),
+            switch_sticky: r(368, 450, 416, 476),
+            div_5: r(32, 480, 416, 481),
+            boot_logo_title: r(32, 484, 252, 504),
+            boot_logo_hint: r(32, 503, 252, 522),
+            btn_choose_boot_logo: r(256, 489, 336, 519),
+            btn_restore_boot_logo: r(344, 489, 416, 519),
 
-            footer_status: r(18, 726, 276, 754),
-            btn_refresh: r(282, 726, 360, 754),
-            btn_exit: r(368, 726, 432, 754),
+            card_gpu: r(16, 538, 432, 610),
+            gpu_title: r(32, 546, 200, 564),
+            gpu_hint: r(230, 546, 416, 564),
+            gpu_bar: r(32, 568, 416, 602),
+            gpu_segs: segments::<3>(r, 32, 568, 416, 602),
+
+            footer_status: r(18, page.height() - 38, 276, page.height() - 10),
+            btn_refresh: r(282, page.height() - 38, 360, page.height() - 10),
+            btn_exit: r(368, page.height() - 38, 432, page.height() - 10),
         }
     }
 
@@ -348,7 +405,19 @@ impl Layout {
     }
 }
 
+fn segments<const N: usize>(
+    rect: impl Fn(i32, i32, i32, i32) -> RECT,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> [RECT; N] {
+    let edge = |index: usize| left + (right - left) * index as i32 / N as i32;
+    std::array::from_fn(|index| rect(edge(index), top, edge(index + 1), bottom))
+}
+
 struct AppUi {
+    page: Page,
     layout: Layout,
     hfont_title: HFONT,
     hfont_section: HFONT,
@@ -387,7 +456,8 @@ impl AppUi {
             let tray_icon =
                 load_embedded_icon(hinst, 32).unwrap_or_else(|| create_predator_tray_icon());
             Self {
-                layout: Layout::new(dpi),
+                page: Page::default(),
+                layout: Layout::new(dpi, Page::default()),
                 hfont_title: create_ui_font(dpi, 18, 600, w!("Segoe UI Variable Display")),
                 hfont_section: create_ui_font(dpi, 13, 600, w!("Segoe UI Variable Text")),
                 hfont_body: create_ui_font(dpi, 13, 400, w!("Segoe UI Variable Text")),
@@ -433,7 +503,7 @@ impl AppUi {
                     let _ = DeleteObject(HGDIOBJ(f.0));
                 }
             }
-            self.layout = Layout::new(dpi);
+            self.layout = Layout::new(dpi, self.page);
             self.hfont_title = create_ui_font(dpi, 18, 600, w!("Segoe UI Variable Display"));
             self.hfont_section = create_ui_font(dpi, 13, 600, w!("Segoe UI Variable Text"));
             self.hfont_body = create_ui_font(dpi, 13, 400, w!("Segoe UI Variable Text"));
@@ -454,8 +524,17 @@ impl AppUi {
     }
 
     fn is_target_enabled(&self, target: HitTarget) -> bool {
+        if !target.is_on_page(self.page) {
+            return false;
+        }
+        if matches!(target, HitTarget::Tab(_) | HitTarget::BtnRefresh | HitTarget::BtnExit) {
+            return true;
+        }
+        if matches!(target, HitTarget::BtnChooseBootLogo | HitTarget::BtnRestoreBootLogo) {
+            return self.worker.is_some();
+        }
         let Some(sn) = self.snapshot() else {
-            return matches!(target, HitTarget::BtnRefresh | HitTarget::BtnExit);
+            return false;
         };
         let allowed = sn.power.allowed_modes(sn.mode_cap);
         let slot0_mode = if sn.power.ac_online {
@@ -471,6 +550,7 @@ impl AppUi {
             HitTarget::KbEffect(_) | HitTarget::KbColor(_) | HitTarget::KbBrightness(_) => {
                 sn.kb_lighting.is_some()
             }
+            HitTarget::KbSpeed(_) => sn.kb_lighting.is_some_and(|kb| kb.effect.uses_speed()),
             HitTarget::SettingBattery => sn.settings.battery_limit_80.supported,
             HitTarget::UsbCutoff(_) => sn.settings.usb_charging.enabled,
             _ => true,
@@ -478,56 +558,16 @@ impl AppUi {
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Option<HitTarget> {
-        let l = &self.layout;
-        let checks: &[(RECT, HitTarget)] = &[
-            (l.perf_segs[0], HitTarget::ModeSlot0),
-            (l.perf_segs[1], HitTarget::ModeBalanced),
-            (l.perf_segs[2], HitTarget::ModePerf),
-            (l.perf_segs[3], HitTarget::ModeTurbo),
-            (l.fans_segs[0], HitTarget::FanAuto),
-            (l.fans_segs[1], HitTarget::FanMax),
-            (l.fans_segs[2], HitTarget::FanCustom),
-            (l.cpu_track, HitTarget::SliderCpu),
-            (l.gpu_track, HitTarget::SliderGpu),
-            (l.kb_segs[0], HitTarget::KbEffect(KbEffect::Static)),
-            (l.kb_segs[1], HitTarget::KbEffect(KbEffect::Breathing)),
-            (l.kb_segs[2], HitTarget::KbEffect(KbEffect::Wave)),
-            (l.kb_segs[3], HitTarget::KbEffect(KbEffect::Neon)),
-            (l.kb_swatches[0], HitTarget::KbColor(0)),
-            (l.kb_swatches[1], HitTarget::KbColor(1)),
-            (l.kb_swatches[2], HitTarget::KbColor(2)),
-            (l.kb_swatches[3], HitTarget::KbColor(3)),
-            (l.kb_swatches[4], HitTarget::KbColor(4)),
-            (l.kb_swatches[5], HitTarget::KbColor(5)),
-            (l.kb_bright_chips[0], HitTarget::KbBrightness(0)),
-            (l.kb_bright_chips[1], HitTarget::KbBrightness(35)),
-            (l.kb_bright_chips[2], HitTarget::KbBrightness(70)),
-            (l.kb_bright_chips[3], HitTarget::KbBrightness(100)),
-            (l.row_battery, HitTarget::SettingBattery),
-            (l.chip_usb_10, HitTarget::UsbCutoff(10)),
-            (l.chip_usb_20, HitTarget::UsbCutoff(20)),
-            (l.chip_usb_30, HitTarget::UsbCutoff(30)),
-            (l.row_usb, HitTarget::SettingUsb),
-            (l.row_boot, HitTarget::SettingBoot),
-            (l.row_kb30, HitTarget::SettingKb30),
-            (l.row_sticky, HitTarget::SettingSticky),
-            (l.gpu_segs[0], HitTarget::GpuOptimus),
-            (l.gpu_segs[1], HitTarget::GpuAuto),
-            (l.gpu_segs[2], HitTarget::GpuNvidia),
-            (l.btn_refresh, HitTarget::BtnRefresh),
-            (l.btn_exit, HitTarget::BtnExit),
-        ];
-        for &(rc, target) in checks {
-            if pt_in_rect(rc, x, y) {
-                return Some(target);
-            }
-        }
-        None
+        FOCUS_ORDER.iter().copied().find(|&target| {
+            target.is_on_page(self.page) && pt_in_rect(self.target_rect(target), x, y)
+        })
     }
 
     fn target_rect(&self, target: HitTarget) -> RECT {
         let l = &self.layout;
         match target {
+            HitTarget::Tab(Page::Performance) => l.tab_segs[0],
+            HitTarget::Tab(Page::Advanced) => l.tab_segs[1],
             HitTarget::ModeSlot0 => l.perf_segs[0],
             HitTarget::ModeBalanced => l.perf_segs[1],
             HitTarget::ModePerf => l.perf_segs[2],
@@ -546,6 +586,7 @@ impl AppUi {
             HitTarget::KbBrightness(1..=45) => l.kb_bright_chips[1],
             HitTarget::KbBrightness(46..=80) => l.kb_bright_chips[2],
             HitTarget::KbBrightness(_) => l.kb_bright_chips[3],
+            HitTarget::KbSpeed(speed) => l.kb_speed_segs[usize::from(speed - 1)],
             HitTarget::SettingBattery => l.row_battery,
             HitTarget::SettingUsb => l.row_usb,
             HitTarget::UsbCutoff(10) => l.chip_usb_10,
@@ -554,6 +595,8 @@ impl AppUi {
             HitTarget::SettingBoot => l.row_boot,
             HitTarget::SettingKb30 => l.row_kb30,
             HitTarget::SettingSticky => l.row_sticky,
+            HitTarget::BtnChooseBootLogo => l.btn_choose_boot_logo,
+            HitTarget::BtnRestoreBootLogo => l.btn_restore_boot_logo,
             HitTarget::GpuOptimus => l.gpu_segs[0],
             HitTarget::GpuAuto => l.gpu_segs[1],
             HitTarget::GpuNvidia => l.gpu_segs[2],
@@ -711,7 +754,7 @@ pub fn run_gui(start_in_tray: bool, no_elevate: bool) -> Result<()> {
             left: 0,
             top: 0,
             right: WIN_W,
-            bottom: WIN_H,
+            bottom: Page::default().height(),
         };
         let _ = AdjustWindowRectEx(&mut rect, style, false, ex_style);
 
@@ -811,7 +854,7 @@ unsafe extern "system" fn wnd_proc(
             }
 
             apply_dark_dwm(hwnd);
-            resize_for_dpi(hwnd, dpi);
+            resize_for_dpi(hwnd, dpi, ui.page);
 
             let _ = register_predator_raw_input(hwnd);
             add_or_update_tray(hwnd, &mut ui, NIM_ADD);
@@ -859,11 +902,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_SHOW_WINDOW => {
-            show_and_position_window(hwnd);
-            if let Some(ui) = get_ui(hwnd) {
-                ui.send_cmd(WorkerCmd::RefreshAll);
-            }
-            let _ = SetTimer(hwnd, TIMER_REFRESH_ID, 2000, None);
+            reopen_window(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1049,7 +1088,7 @@ unsafe extern "system" fn wnd_proc(
                     InputAction::None
                 };
                 match act {
-                    InputAction::Toggle => toggle_window(hwnd),
+                    InputAction::Toggle => toggle_window_from_hotkey(hwnd),
                     InputAction::Refresh => {
                         if let Some(ui) = get_ui(hwnd) {
                             ui.send_cmd(WorkerCmd::RefreshAll);
@@ -1062,7 +1101,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             if wparam.0 == HOTKEY_TOGGLE_ID as usize {
-                toggle_window(hwnd);
+                toggle_window_from_hotkey(hwnd);
             }
             LRESULT(0)
         }
@@ -1093,7 +1132,7 @@ unsafe extern "system" fn wnd_proc(
                 let new_dpi = (wparam.0 & 0xFFFF) as i32;
                 if new_dpi > 0 {
                     ui.apply_dpi(new_dpi);
-                    resize_for_dpi(hwnd, new_dpi);
+                    resize_for_dpi(hwnd, new_dpi, ui.page);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1150,7 +1189,13 @@ unsafe extern "system" fn wnd_proc(
                         None => KeyAction::Unhandled,
                     }
                 } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
-                    if let Some(f @ (HitTarget::SliderCpu | HitTarget::SliderGpu)) = ui.focused {
+                    if let Some(HitTarget::Tab(page)) = ui.focused {
+                        let next = match page {
+                            Page::Performance => Page::Advanced,
+                            Page::Advanced => Page::Performance,
+                        };
+                        KeyAction::Activate(HitTarget::Tab(next))
+                    } else if let Some(f @ (HitTarget::SliderCpu | HitTarget::SliderGpu)) = ui.focused {
                         let delta: i16 = if vk == VK_RIGHT.0 { 5 } else { -5 };
                         if f == HitTarget::SliderCpu {
                             ui.cpu_slider_val = (ui.cpu_slider_val as i16 + delta).clamp(0, 100) as u8;
@@ -1216,11 +1261,9 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn advance_focus(ui: &mut AppUi, backwards: bool) {
-    let mut all: Vec<HitTarget> = FOCUS_ORDER.to_vec();
-    all.push(HitTarget::BtnRefresh);
-    all.push(HitTarget::BtnExit);
-    let enabled: Vec<HitTarget> = all
-        .into_iter()
+    let enabled: Vec<HitTarget> = FOCUS_ORDER
+        .iter()
+        .copied()
         .filter(|&t| ui.is_target_enabled(t))
         .collect();
     if enabled.is_empty() {
@@ -1235,6 +1278,7 @@ fn advance_focus(ui: &mut AppUi, backwards: bool) {
                 (idx + 1) % enabled.len()
             }
         }
+        None if backwards => enabled.len() - 1,
         None => 0,
     };
     ui.focused = Some(enabled[next_idx]);
@@ -1242,6 +1286,35 @@ fn advance_focus(ui: &mut AppUi, backwards: bool) {
 
 unsafe fn activate_target(hwnd: HWND, target: HitTarget) {
     match target {
+        HitTarget::Tab(page) => switch_page(hwnd, page),
+        HitTarget::BtnChooseBootLogo => match choose_image(hwnd) {
+            Ok(Some(path)) => {
+                let msg = format!(
+                    concat!(
+                        "Use \"{}\" as your boot logo?\n\n",
+                        "Restart Windows with boot animation enabled to see the new image."
+                    ),
+                    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+                );
+                if confirm_boot_logo(hwnd, &msg) {
+                    if let Some(ui) = get_ui(hwnd) {
+                        ui.send_cmd(WorkerCmd::SetBootLogo(path));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let msg: Vec<u16> = error.message().encode_utf16().chain(Some(0)).collect();
+                let _ = MessageBoxW(hwnd, PCWSTR(msg.as_ptr()), w!("Boot logo"), MB_OK | MB_ICONERROR);
+            }
+        },
+        HitTarget::BtnRestoreBootLogo => {
+            if confirm_boot_logo(hwnd, "Restore the default Acer boot logo?") {
+                if let Some(ui) = get_ui(hwnd) {
+                    ui.send_cmd(WorkerCmd::RestoreDefaultBootLogo);
+                }
+            }
+        }
         HitTarget::BtnExit => {
             let _ = DestroyWindow(hwnd);
         }
@@ -1303,7 +1376,6 @@ unsafe fn activate_target(hwnd: HWND, target: HitTarget) {
                         .and_then(|s| s.kb_lighting)
                         .unwrap_or_default();
                     kb.effect = effect;
-                    kb.speed = 4;
                     kb.direction = 2;
                     if kb.brightness == 0 {
                         kb.brightness = ui.last_kb_brightness.max(35);
@@ -1343,6 +1415,7 @@ unsafe fn activate_target(hwnd: HWND, target: HitTarget) {
                     }
                     ui.send_cmd(WorkerCmd::SetKbLighting(kb));
                 }
+                HitTarget::KbSpeed(speed) => ui.send_cmd(WorkerCmd::SetKbSpeed(speed)),
                 HitTarget::SettingBattery => {
                     let cur = ui
                         .snapshot()
@@ -1382,13 +1455,26 @@ unsafe fn activate_target(hwnd: HWND, target: HitTarget) {
                     ui.send_cmd(WorkerCmd::SetStickyKeys(!cur));
                 }
                 HitTarget::BtnRefresh => ui.send_cmd(WorkerCmd::RefreshAll),
-                HitTarget::BtnExit
+                HitTarget::Tab(_)
+                | HitTarget::BtnChooseBootLogo
+                | HitTarget::BtnRestoreBootLogo
+                | HitTarget::BtnExit
                 | HitTarget::GpuOptimus
                 | HitTarget::GpuAuto
                 | HitTarget::GpuNvidia => {}
             }
         }
     }
+}
+
+unsafe fn confirm_boot_logo(hwnd: HWND, message: &str) -> bool {
+    let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    MessageBoxW(
+        hwnd,
+        PCWSTR(wide.as_ptr()),
+        w!("Boot logo"),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) == IDYES
 }
 
 unsafe fn handle_tray_command(hwnd: HWND, id: i32) {
@@ -1454,7 +1540,6 @@ unsafe fn handle_tray_command(hwnd: HWND, id: i32) {
                 .and_then(|s| s.kb_lighting)
                 .unwrap_or_default();
             kb.effect = eff;
-            kb.speed = 4;
             kb.direction = 2;
             if kb.brightness == 0 {
                 kb.brightness = ui.last_kb_brightness.max(35);
@@ -1472,12 +1557,48 @@ unsafe fn toggle_window(hwnd: HWND) {
     if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
         hide_window(hwnd);
     } else {
-        show_and_position_window(hwnd);
-        if let Some(ui) = get_ui(hwnd) {
-            ui.send_cmd(WorkerCmd::RefreshAll);
-        }
-        let _ = SetTimer(hwnd, TIMER_REFRESH_ID, 2000, None);
+        reopen_window(hwnd);
     }
+}
+
+unsafe fn toggle_window_from_hotkey(hwnd: HWND) {
+    if GetForegroundWindow() == hwnd && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+        hide_window(hwnd);
+    } else {
+        reopen_window(hwnd);
+    }
+}
+
+unsafe fn reopen_window(hwnd: HWND) {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        switch_page(hwnd, Page::default());
+    }
+    show_and_position_window(hwnd);
+    if let Some(ui) = get_ui(hwnd) {
+        ui.send_cmd(WorkerCmd::RefreshAll);
+    }
+    let _ = SetTimer(hwnd, TIMER_REFRESH_ID, 2000, None);
+}
+
+unsafe fn switch_page(hwnd: HWND, page: Page) {
+    let Some(ui) = get_ui(hwnd) else {
+        return;
+    };
+    ui.focused = match ui.focused {
+        Some(HitTarget::Tab(_)) => Some(HitTarget::Tab(page)),
+        _ => None,
+    };
+    if ui.page == page {
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
+    let dpi = ui.layout.dpi;
+    ui.page = page;
+    ui.layout = Layout::new(dpi, page);
+    ui.hovered = None;
+    ui.pressed = None;
+    resize_for_dpi(hwnd, dpi, page);
+    let _ = InvalidateRect(hwnd, None, false);
 }
 
 unsafe fn hide_window(hwnd: HWND) {
@@ -1487,7 +1608,7 @@ unsafe fn hide_window(hwnd: HWND) {
 
 unsafe fn show_and_position_window(hwnd: HWND) {
     let mut win_rc = RECT::default();
-    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut win_rc);
+    let _ = GetWindowRect(hwnd, &mut win_rc);
     let w = win_rc.right - win_rc.left;
     let h = win_rc.bottom - win_rc.top;
 
@@ -1553,7 +1674,7 @@ unsafe fn apply_dark_dwm(hwnd: HWND) {
     );
 }
 
-unsafe fn resize_for_dpi(hwnd: HWND, dpi: i32) {
+unsafe fn resize_for_dpi(hwnd: HWND, dpi: i32, page: Page) {
     let scale = |v: i32| (v * dpi + 48) / 96;
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let ex_style = WS_EX_APPWINDOW;
@@ -1561,19 +1682,37 @@ unsafe fn resize_for_dpi(hwnd: HWND, dpi: i32) {
         left: 0,
         top: 0,
         right: scale(WIN_W),
-        bottom: scale(WIN_H),
+        bottom: scale(page.height()),
     };
     if AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi as u32).is_err() {
         let _ = AdjustWindowRectEx(&mut rect, style, false, ex_style);
     }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let mut window = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut window);
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let screen = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let (x, y) = if GetMonitorInfoW(screen, &mut monitor).as_bool() {
+        let work = monitor.rcWork;
+        (
+            window.left.clamp(work.left, (work.right - width).max(work.left)),
+            window.top.clamp(work.top, (work.bottom - height).max(work.top)),
+        )
+    } else {
+        (window.left, window.top)
+    };
     let _ = SetWindowPos(
         hwnd,
         None,
-        0,
-        0,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        x,
+        y,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
     );
 }
 
@@ -1615,6 +1754,25 @@ fn render_m3_frame(ui: &mut AppUi) {
     let l = &ui.layout;
     let s = |v: i32| l.s(v);
     let sn = ui.ui_snapshot.snapshot.as_ref();
+    let is_performance = ui.page == Page::Performance;
+    let tab_items = [
+        SegItem {
+            target: HitTarget::Tab(Page::Performance),
+            rc: l.tab_segs[0],
+            label: "Performance & Fan",
+            selected: is_performance,
+            enabled: true,
+            tertiary: false,
+        },
+        SegItem {
+            target: HitTarget::Tab(Page::Advanced),
+            rc: l.tab_segs[1],
+            label: "Advanced",
+            selected: !is_performance,
+            enabled: true,
+            tertiary: false,
+        },
+    ];
 
     let ac_online = sn.map(|s| s.power.ac_online).unwrap_or(true);
     let slot0_mode = if ac_online {
@@ -1769,6 +1927,24 @@ fn render_m3_frame(ui: &mut AppUi) {
         },
     ];
 
+    let kb_speed = kb_state
+        .and_then(|kb| kb.animation_speed())
+        .or(ui.ui_snapshot.config.kb_speed)
+        .unwrap_or(KB_DEFAULT_SPEED);
+    let speed_items = std::array::from_fn::<_, 9, _>(|index| {
+        let speed = index as u8 + 1;
+        let target = HitTarget::KbSpeed(speed);
+        let enabled = ui.is_target_enabled(target);
+        SegItem {
+            target,
+            rc: l.kb_speed_segs[index],
+            label: KB_SPEED_LABELS[index],
+            selected: enabled && speed == kb_speed,
+            enabled,
+            tertiary: false,
+        }
+    });
+
     let cpu_custom_active = sn.is_some_and(|x| x.fan.cpu_behavior == FanBehavior::Custom);
     let gpu_custom_active = sn.is_some_and(|x| x.fan.gpu_behavior == FanBehavior::Custom);
 
@@ -1786,12 +1962,20 @@ fn render_m3_frame(ui: &mut AppUi) {
         None => ("Connecting...", COL_SURFACE_HIGH, COL_ON_SURFACE_VARIANT),
     };
 
+    let mut tab_w = [0i32; 2];
+    let mut speed_w = [0i32; 9];
     let mut perf_w = [0i32; 4];
     let mut fan_w = [0i32; 3];
     let mut kb_w = [0i32; 4];
     let mut gpu_w = [0i32; 3];
     let chip_w = {
         let c = ui.canvas.as_ref().expect("canvas present");
+        for (i, item) in tab_items.iter().enumerate() {
+            tab_w[i] = c.measure_text_width(ui.hfont_label, item.label);
+        }
+        for (i, item) in speed_items.iter().enumerate() {
+            speed_w[i] = c.measure_text_width(ui.hfont_small, item.label);
+        }
         for (i, item) in perf_items.iter().enumerate() {
             perf_w[i] = c.measure_text_width(ui.hfont_label, item.label);
         }
@@ -1811,10 +1995,17 @@ fn render_m3_frame(ui: &mut AppUi) {
         ]
     };
 
+    let usb_chips = [
+        (10u8, l.chip_usb_10, chip_w[0]),
+        (20u8, l.chip_usb_20, chip_w[1]),
+        (30u8, l.chip_usb_30, chip_w[2]),
+    ];
+
+    let boot_logo_enabled = ui.is_target_enabled(HitTarget::BtnChooseBootLogo);
     let hovered = ui.hovered;
     let pressed = ui.pressed;
     let dragging = ui.dragging_slider;
-    let focused = ui.focused;
+    let focused = ui.focused.filter(|&target| ui.is_target_enabled(target));
     let cpu_val = ui.cpu_slider_val;
     let gpu_val = ui.gpu_slider_val;
 
@@ -1838,224 +2029,259 @@ fn render_m3_frame(ui: &mut AppUi) {
 
     c.fill_rounded_rect(l.header_chip, s(12) as f32, ac_bg);
 
+    draw_segmented_bar(
+        c,
+        l.tab_bar,
+        &tab_items,
+        &tab_w,
+        hovered,
+        pressed,
+        s(17) as f32,
+        s(9) as f32,
+        s(2) as f32,
+        s(1) as f32,
+    );
+
     let r_card = s(16) as f32;
-    c.fill_rounded_rect(l.card_perf, r_card, COL_CARD);
-    c.fill_rounded_rect(l.card_fans, r_card, COL_CARD);
-    c.fill_rounded_rect(l.card_kb, r_card, COL_CARD);
-    c.fill_rounded_rect(l.card_settings, r_card, COL_CARD);
-    c.fill_rounded_rect(l.card_gpu, r_card, COL_CARD);
+    if is_performance {
+        c.fill_rounded_rect(l.card_perf, r_card, COL_CARD);
+        c.fill_rounded_rect(l.card_fans, r_card, COL_CARD);
 
-    draw_segmented_bar(
-        c,
-        l.perf_bar,
-        &perf_items,
-        &perf_w,
-        hovered,
-        pressed,
-        s(17) as f32,
-        s(9) as f32,
-        s(2) as f32,
-        s(1) as f32,
-    );
-    draw_segmented_bar(
-        c,
-        l.fans_bar,
-        &fan_items,
-        &fan_w,
-        hovered,
-        pressed,
-        s(17) as f32,
-        s(9) as f32,
-        s(2) as f32,
-        s(1) as f32,
-    );
-    draw_segmented_bar(
-        c,
-        l.kb_bar,
-        &kb_items,
-        &kb_w,
-        hovered,
-        pressed,
-        s(17) as f32,
-        s(9) as f32,
-        s(2) as f32,
-        s(1) as f32,
-    );
-    draw_segmented_bar(
-        c,
-        l.gpu_bar,
-        &gpu_items,
-        &gpu_w,
-        hovered,
-        pressed,
-        s(17) as f32,
-        s(9) as f32,
-        s(2) as f32,
-        s(1) as f32,
-    );
+        draw_segmented_bar(
+            c,
+            l.perf_bar,
+            &perf_items,
+            &perf_w,
+            hovered,
+            pressed,
+            s(17) as f32,
+            s(9) as f32,
+            s(2) as f32,
+            s(1) as f32,
+        );
+        draw_segmented_bar(
+            c,
+            l.fans_bar,
+            &fan_items,
+            &fan_w,
+            hovered,
+            pressed,
+            s(17) as f32,
+            s(9) as f32,
+            s(2) as f32,
+            s(1) as f32,
+        );
+        draw_m3_slider(
+            c,
+            l.cpu_track,
+            cpu_val,
+            cpu_custom_active || dragging == Some(HitTarget::SliderCpu),
+            hovered == Some(HitTarget::SliderCpu),
+            dragging == Some(HitTarget::SliderCpu),
+            l,
+        );
+        draw_m3_slider(
+            c,
+            l.gpu_track,
+            gpu_val,
+            gpu_custom_active || dragging == Some(HitTarget::SliderGpu),
+            hovered == Some(HitTarget::SliderGpu),
+            dragging == Some(HitTarget::SliderGpu),
+            l,
+        );
+    } else {
+        c.fill_rounded_rect(l.card_kb, r_card, COL_CARD);
+        c.fill_rounded_rect(l.card_settings, r_card, COL_CARD);
+        c.fill_rounded_rect(l.card_gpu, r_card, COL_CARD);
 
-    draw_m3_slider(
-        c,
-        l.cpu_track,
-        cpu_val,
-        cpu_custom_active || dragging == Some(HitTarget::SliderCpu),
-        hovered == Some(HitTarget::SliderCpu),
-        dragging == Some(HitTarget::SliderCpu),
-        l,
-    );
-    draw_m3_slider(
-        c,
-        l.gpu_track,
-        gpu_val,
-        gpu_custom_active || dragging == Some(HitTarget::SliderGpu),
-        hovered == Some(HitTarget::SliderGpu),
-        dragging == Some(HitTarget::SliderGpu),
-        l,
-    );
+        draw_segmented_bar(
+            c,
+            l.kb_bar,
+            &kb_items,
+            &kb_w,
+            hovered,
+            pressed,
+            s(17) as f32,
+            s(9) as f32,
+            s(2) as f32,
+            s(1) as f32,
+        );
+        draw_segmented_bar(
+            c,
+            l.gpu_bar,
+            &gpu_items,
+            &gpu_w,
+            hovered,
+            pressed,
+            s(17) as f32,
+            s(9) as f32,
+            s(2) as f32,
+            s(1) as f32,
+        );
 
-    // Keyboard lighting color swatches & brightness chips
-    let kb_color_active = kb_en && kb_bright > 0 && kb_eff.is_some_and(|e| e.uses_color());
-    for (idx, (&(_, rgb), &sw_rc)) in KB_COLOR_PRESETS
-        .iter()
-        .zip(l.kb_swatches.iter())
-        .enumerate()
-    {
-        let target = HitTarget::KbColor(idx);
-        let cx = (sw_rc.left + sw_rc.right) as f32 * 0.5;
-        let cy = (sw_rc.top + sw_rc.bottom) as f32 * 0.5;
-        let sel = kb_color_active && kb_color == rgb;
-        let base_col = Rgba::rgb(rgb[0], rgb[1], rgb[2]);
-        let fill_col = if kb_en {
-            base_col
-        } else {
-            base_col.with_alpha(96)
-        };
-        if kb_en && (pressed == Some(target) || hovered == Some(target)) {
-            let halo = if pressed == Some(target) {
-                COL_STATE_PRESSED
+        draw_segmented_bar(
+            c,
+            l.kb_speed_bar,
+            &speed_items,
+            &speed_w,
+            hovered,
+            pressed,
+            s(13) as f32,
+            s(7) as f32,
+            s(2) as f32,
+            s(1) as f32,
+        );
+
+        // Keyboard lighting color swatches & brightness chips
+        let kb_color_active = kb_en && kb_bright > 0 && kb_eff.is_some_and(|e| e.uses_color());
+        for (idx, (&(_, rgb), &sw_rc)) in KB_COLOR_PRESETS
+            .iter()
+            .zip(l.kb_swatches.iter())
+            .enumerate()
+        {
+            let target = HitTarget::KbColor(idx);
+            let cx = (sw_rc.left + sw_rc.right) as f32 * 0.5;
+            let cy = (sw_rc.top + sw_rc.bottom) as f32 * 0.5;
+            let sel = kb_color_active && kb_color == rgb;
+            let base_col = Rgba::rgb(rgb[0], rgb[1], rgb[2]);
+            let fill_col = if kb_en {
+                base_col
             } else {
-                COL_STATE_HOVER
+                base_col.with_alpha(96)
             };
-            c.fill_circle(cx, cy, s(12) as f32, halo);
-        }
-        if sel {
-            c.fill_circle(cx, cy, s(11) as f32, COL_ON_SURFACE);
-            c.fill_circle(cx, cy, s(9) as f32, COL_CARD);
-            c.fill_circle(cx, cy, s(7) as f32, fill_col);
-        } else {
-            c.fill_circle(cx, cy, s(9) as f32, fill_col);
-        }
-    }
-
-    let r_kb_chip = s(8) as f32;
-    for (idx, (&(_, pct), &chip_rc)) in KB_BRIGHTNESS_PRESETS
-        .iter()
-        .zip(l.kb_bright_chips.iter())
-        .enumerate()
-    {
-        let target = HitTarget::KbBrightness(pct);
-        let sel = kb_en && kb_bright_idx == Some(idx);
-        if sel {
-            c.fill_rounded_rect(chip_rc, r_kb_chip, COL_SECONDARY_CONTAINER);
-            if pressed == Some(target) {
-                c.fill_rounded_rect(chip_rc, r_kb_chip, COL_STATE_PRESSED);
-            } else if hovered == Some(target) {
-                c.fill_rounded_rect(chip_rc, r_kb_chip, COL_STATE_HOVER);
+            if kb_en && (pressed == Some(target) || hovered == Some(target)) {
+                let halo = if pressed == Some(target) {
+                    COL_STATE_PRESSED
+                } else {
+                    COL_STATE_HOVER
+                };
+                c.fill_circle(cx, cy, s(12) as f32, halo);
             }
-        } else {
-            if kb_en {
+            if sel {
+                c.fill_circle(cx, cy, s(11) as f32, COL_ON_SURFACE);
+                c.fill_circle(cx, cy, s(9) as f32, COL_CARD);
+                c.fill_circle(cx, cy, s(7) as f32, fill_col);
+            } else {
+                c.fill_circle(cx, cy, s(9) as f32, fill_col);
+            }
+        }
+
+        let r_kb_chip = s(8) as f32;
+        for (idx, (&(_, pct), &chip_rc)) in KB_BRIGHTNESS_PRESETS
+            .iter()
+            .zip(l.kb_bright_chips.iter())
+            .enumerate()
+        {
+            let target = HitTarget::KbBrightness(pct);
+            let sel = kb_en && kb_bright_idx == Some(idx);
+            if sel {
+                c.fill_rounded_rect(chip_rc, r_kb_chip, COL_SECONDARY_CONTAINER);
                 if pressed == Some(target) {
                     c.fill_rounded_rect(chip_rc, r_kb_chip, COL_STATE_PRESSED);
                 } else if hovered == Some(target) {
                     c.fill_rounded_rect(chip_rc, r_kb_chip, COL_STATE_HOVER);
                 }
-            }
-            let border = if kb_en {
-                COL_OUTLINE_VARIANT
             } else {
-                COL_ON_SURFACE.with_alpha(31)
-            };
-            c.stroke_rounded_rect(chip_rc, r_kb_chip, s(1).max(1) as f32, border);
+                if kb_en {
+                    if pressed == Some(target) {
+                        c.fill_rounded_rect(chip_rc, r_kb_chip, COL_STATE_PRESSED);
+                    } else if hovered == Some(target) {
+                        c.fill_rounded_rect(chip_rc, r_kb_chip, COL_STATE_HOVER);
+                    }
+                }
+                let border = if kb_en {
+                    COL_OUTLINE_VARIANT
+                } else {
+                    COL_ON_SURFACE.with_alpha(31)
+                };
+                c.stroke_rounded_rect(chip_rc, r_kb_chip, s(1).max(1) as f32, border);
+            }
         }
-    }
 
-    draw_row_state(c, HitTarget::SettingBattery, l.row_battery, batt_en);
-    draw_m3_switch(
-        c,
-        l.switch_battery,
-        batt_on,
-        batt_en,
-        hovered == Some(HitTarget::SettingBattery),
-        pressed == Some(HitTarget::SettingBattery),
-        l,
-    );
-    c.fill_rect(l.div_1, COL_OUTLINE_VARIANT);
-
-    draw_row_state(c, HitTarget::SettingUsb, l.row_usb, true);
-    draw_m3_switch(
-        c,
-        l.switch_usb,
-        usb_on,
-        true,
-        hovered == Some(HitTarget::SettingUsb),
-        pressed == Some(HitTarget::SettingUsb),
-        l,
-    );
-
-    let usb_chips = [
-        (10u8, l.chip_usb_10, chip_w[0]),
-        (20u8, l.chip_usb_20, chip_w[1]),
-        (30u8, l.chip_usb_30, chip_w[2]),
-    ];
-    for (pct, chip_rc, tw) in usb_chips {
-        let target = HitTarget::UsbCutoff(pct);
-        draw_m3_filter_chip(
+        draw_row_state(c, HitTarget::SettingBattery, l.row_battery, batt_en);
+        draw_m3_switch(
             c,
-            chip_rc,
-            usb_on && usb_cutoff == pct,
-            usb_on,
-            hovered == Some(target),
-            pressed == Some(target),
-            tw,
+            l.switch_battery,
+            batt_on,
+            batt_en,
+            hovered == Some(HitTarget::SettingBattery),
+            pressed == Some(HitTarget::SettingBattery),
             l,
         );
+        c.fill_rect(l.div_1, COL_OUTLINE_VARIANT);
+
+        draw_row_state(c, HitTarget::SettingUsb, l.row_usb, true);
+        draw_m3_switch(
+            c,
+            l.switch_usb,
+            usb_on,
+            true,
+            hovered == Some(HitTarget::SettingUsb),
+            pressed == Some(HitTarget::SettingUsb),
+            l,
+        );
+
+        for (pct, chip_rc, tw) in usb_chips {
+            let target = HitTarget::UsbCutoff(pct);
+            draw_m3_filter_chip(
+                c,
+                chip_rc,
+                usb_on && usb_cutoff == pct,
+                usb_on,
+                hovered == Some(target),
+                pressed == Some(target),
+                tw,
+                l,
+            );
+        }
+        c.fill_rect(l.div_2, COL_OUTLINE_VARIANT);
+
+        draw_row_state(c, HitTarget::SettingBoot, l.row_boot, true);
+        draw_m3_switch(
+            c,
+            l.switch_boot,
+            boot_on,
+            true,
+            hovered == Some(HitTarget::SettingBoot),
+            pressed == Some(HitTarget::SettingBoot),
+            l,
+        );
+        c.fill_rect(l.div_3, COL_OUTLINE_VARIANT);
+
+        draw_row_state(c, HitTarget::SettingKb30, l.row_kb30, true);
+        draw_m3_switch(
+            c,
+            l.switch_kb30,
+            kb30_on,
+            true,
+            hovered == Some(HitTarget::SettingKb30),
+            pressed == Some(HitTarget::SettingKb30),
+            l,
+        );
+        c.fill_rect(l.div_4, COL_OUTLINE_VARIANT);
+
+        draw_row_state(c, HitTarget::SettingSticky, l.row_sticky, true);
+        draw_m3_switch(
+            c,
+            l.switch_sticky,
+            sticky_on,
+            true,
+            hovered == Some(HitTarget::SettingSticky),
+            pressed == Some(HitTarget::SettingSticky),
+            l,
+        );
+
+
+        c.fill_rect(l.div_5, COL_OUTLINE_VARIANT);
+        for (target, rc) in [
+            (HitTarget::BtnChooseBootLogo, l.btn_choose_boot_logo),
+            (HitTarget::BtnRestoreBootLogo, l.btn_restore_boot_logo),
+        ] {
+            c.fill_rounded_rect(rc, s(10) as f32, COL_SURFACE_HIGH);
+            draw_row_state(c, target, rc, boot_logo_enabled);
+            c.stroke_rounded_rect(rc, s(10) as f32, s(1).max(1) as f32, COL_OUTLINE_VARIANT);
+        }
     }
-    c.fill_rect(l.div_2, COL_OUTLINE_VARIANT);
-
-    draw_row_state(c, HitTarget::SettingBoot, l.row_boot, true);
-    draw_m3_switch(
-        c,
-        l.switch_boot,
-        boot_on,
-        true,
-        hovered == Some(HitTarget::SettingBoot),
-        pressed == Some(HitTarget::SettingBoot),
-        l,
-    );
-    c.fill_rect(l.div_3, COL_OUTLINE_VARIANT);
-
-    draw_row_state(c, HitTarget::SettingKb30, l.row_kb30, true);
-    draw_m3_switch(
-        c,
-        l.switch_kb30,
-        kb30_on,
-        true,
-        hovered == Some(HitTarget::SettingKb30),
-        pressed == Some(HitTarget::SettingKb30),
-        l,
-    );
-    c.fill_rect(l.div_4, COL_OUTLINE_VARIANT);
-
-    draw_row_state(c, HitTarget::SettingSticky, l.row_sticky, true);
-    draw_m3_switch(
-        c,
-        l.switch_sticky,
-        sticky_on,
-        true,
-        hovered == Some(HitTarget::SettingSticky),
-        pressed == Some(HitTarget::SettingSticky),
-        l,
-    );
 
     let r_btn = s(14) as f32;
     c.fill_rounded_rect(l.btn_refresh, r_btn, COL_SECONDARY_CONTAINER);
@@ -2076,14 +2302,15 @@ fn render_m3_frame(ui: &mut AppUi) {
     if let Some(foc) = focused {
         let frc = ui.target_rect(foc);
         let r_foc = match foc {
-            HitTarget::ModeSlot0
+            HitTarget::Tab(_)
+            | HitTarget::ModeSlot0
             | HitTarget::ModeBalanced
             | HitTarget::ModePerf
             | HitTarget::ModeTurbo => s(17) as f32,
             HitTarget::FanAuto | HitTarget::FanMax | HitTarget::FanCustom => s(17) as f32,
             HitTarget::KbEffect(_) => s(17) as f32,
             HitTarget::KbColor(_) => s(12) as f32,
-            HitTarget::KbBrightness(_) => s(8) as f32,
+            HitTarget::KbBrightness(_) | HitTarget::KbSpeed(_) => s(8) as f32,
             HitTarget::GpuOptimus | HitTarget::GpuAuto | HitTarget::GpuNvidia => s(17) as f32,
             HitTarget::UsbCutoff(_) => s(8) as f32,
             HitTarget::BtnRefresh | HitTarget::BtnExit => s(14) as f32,
@@ -2112,245 +2339,293 @@ fn render_m3_frame(ui: &mut AppUi) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    c.draw_text(
-        ui.hfont_section,
-        COL_ON_SURFACE,
-        "Performance",
-        l.perf_title,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    if let Some(x) = sn {
-        let (hint, hint_col) = if x.power.ac_online && !x.power.battery_boost {
-            ("Battery < 40%", COL_TERTIARY)
-        } else {
-            (x.mode.display_name(), COL_ON_SURFACE_VARIANT)
-        };
+    draw_segmented_labels(c, ui.hfont_label, &tab_items, &tab_w, s(14));
+    if is_performance {
         c.draw_text(
-            ui.hfont_small,
-            hint_col,
-            hint,
-            l.perf_hint,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            ui.hfont_section,
+            COL_ON_SURFACE,
+            "Performance",
+            l.perf_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-    }
-    draw_segmented_labels(c, ui.hfont_label, &perf_items, &perf_w, s(14));
+        if let Some(x) = sn {
+            let (hint, hint_col) = if x.power.ac_online && !x.power.battery_boost {
+                ("Battery < 40%", COL_TERTIARY)
+            } else {
+                (x.mode.display_name(), COL_ON_SURFACE_VARIANT)
+            };
+            c.draw_text(
+                ui.hfont_small,
+                hint_col,
+                hint,
+                l.perf_hint,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        draw_segmented_labels(c, ui.hfont_label, &perf_items, &perf_w, s(14));
 
-    c.draw_text(
-        ui.hfont_section,
-        COL_ON_SURFACE,
-        "Fans",
-        l.fans_title,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    let rpm_text = match sn {
-        Some(x) => format!("CPU {} RPM  ·  GPU {} RPM", x.fan.cpu_rpm, x.fan.gpu_rpm),
-        None => "CPU -- RPM  ·  GPU -- RPM".to_string(),
-    };
-    c.draw_text(
-        ui.hfont_small,
-        COL_ON_SURFACE_VARIANT,
-        &rpm_text,
-        l.fans_rpm,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-    );
-    draw_segmented_labels(c, ui.hfont_label, &fan_items, &fan_w, s(14));
-
-    c.draw_text(
-        ui.hfont_body,
-        COL_ON_SURFACE_VARIANT,
-        "CPU",
-        l.cpu_label,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_label,
-        if cpu_custom_active || dragging == Some(HitTarget::SliderCpu) {
-            COL_ON_SURFACE
-        } else {
-            COL_ON_SURFACE_VARIANT
-        },
-        &format!("{}%", cpu_val),
-        l.cpu_pct,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_body,
-        COL_ON_SURFACE_VARIANT,
-        "GPU",
-        l.gpu_label,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_label,
-        if gpu_custom_active || dragging == Some(HitTarget::SliderGpu) {
-            COL_ON_SURFACE
-        } else {
-            COL_ON_SURFACE_VARIANT
-        },
-        &format!("{}%", gpu_val),
-        l.gpu_pct,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    c.draw_text(
-        ui.hfont_section,
-        COL_ON_SURFACE,
-        "Keyboard lighting",
-        l.kb_title,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    let kb_hint_text = match (sn, kb_state) {
-        (None, _) => String::new(),
-        (Some(_), None) => "Unavailable".to_string(),
-        (Some(_), Some(kb)) if kb.brightness == 0 => "Off".to_string(),
-        (Some(_), Some(kb)) => format!("{}  ·  {}%", kb.effect.display_name(), kb.brightness),
-    };
-    if !kb_hint_text.is_empty() {
+        c.draw_text(
+            ui.hfont_section,
+            COL_ON_SURFACE,
+            "Fans",
+            l.fans_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let rpm_text = match sn {
+            Some(x) => format!("CPU {} RPM  ·  GPU {} RPM", x.fan.cpu_rpm, x.fan.gpu_rpm),
+            None => "CPU -- RPM  ·  GPU -- RPM".to_string(),
+        };
         c.draw_text(
             ui.hfont_small,
             COL_ON_SURFACE_VARIANT,
-            &kb_hint_text,
-            l.kb_hint,
+            &rpm_text,
+            l.fans_rpm,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
-    }
-    draw_segmented_labels(c, ui.hfont_label, &kb_items, &kb_w, s(14));
-    for (idx, (&(lbl, _), &chip_rc)) in KB_BRIGHTNESS_PRESETS
-        .iter()
-        .zip(l.kb_bright_chips.iter())
-        .enumerate()
-    {
-        let sel = kb_en && kb_bright_idx == Some(idx);
-        let col = if !kb_en {
-            COL_ON_SURFACE.with_alpha(97)
-        } else if sel {
-            COL_ON_SECONDARY_CONTAINER
-        } else {
-            COL_ON_SURFACE_VARIANT
+        draw_segmented_labels(c, ui.hfont_label, &fan_items, &fan_w, s(14));
+
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE_VARIANT,
+            "CPU",
+            l.cpu_label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_label,
+            if cpu_custom_active || dragging == Some(HitTarget::SliderCpu) {
+                COL_ON_SURFACE
+            } else {
+                COL_ON_SURFACE_VARIANT
+            },
+            &format!("{}%", cpu_val),
+            l.cpu_pct,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE_VARIANT,
+            "GPU",
+            l.gpu_label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_label,
+            if gpu_custom_active || dragging == Some(HitTarget::SliderGpu) {
+                COL_ON_SURFACE
+            } else {
+                COL_ON_SURFACE_VARIANT
+            },
+            &format!("{}%", gpu_val),
+            l.gpu_pct,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        c.draw_text(
+            ui.hfont_section,
+            COL_ON_SURFACE,
+            "Keyboard lighting",
+            l.kb_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let kb_hint_text = match (sn, kb_state) {
+            (None, _) => String::new(),
+            (Some(_), None) => "Unavailable".to_string(),
+            (Some(_), Some(kb)) if kb.brightness == 0 => "Off".to_string(),
+            (Some(_), Some(kb)) => format!("{}  ·  {}%", kb.effect.display_name(), kb.brightness),
+        };
+        if !kb_hint_text.is_empty() {
+            c.draw_text(
+                ui.hfont_small,
+                COL_ON_SURFACE_VARIANT,
+                &kb_hint_text,
+                l.kb_hint,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        draw_segmented_labels(c, ui.hfont_label, &kb_items, &kb_w, s(14));
+        for (idx, (&(lbl, _), &chip_rc)) in KB_BRIGHTNESS_PRESETS
+            .iter()
+            .zip(l.kb_bright_chips.iter())
+            .enumerate()
+        {
+            let sel = kb_en && kb_bright_idx == Some(idx);
+            let col = if !kb_en {
+                COL_ON_SURFACE.with_alpha(97)
+            } else if sel {
+                COL_ON_SECONDARY_CONTAINER
+            } else {
+                COL_ON_SURFACE_VARIANT
+            };
+            c.draw_text(
+                ui.hfont_small,
+                col,
+                lbl,
+                chip_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        c.draw_text(
+            ui.hfont_body,
+            if kb_eff.is_some_and(KbEffect::uses_speed) {
+                COL_ON_SURFACE
+            } else {
+                COL_ON_SURFACE.with_alpha(97)
+            },
+            "Effect speed",
+            l.kb_speed_label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_segmented_labels(c, ui.hfont_small, &speed_items, &speed_w, s(11));
+
+        c.draw_text(
+            ui.hfont_section,
+            COL_ON_SURFACE,
+            "Device settings",
+            l.settings_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let row_label_rc = |row: RECT| RECT {
+            left: row.left + s(10),
+            top: row.top,
+            right: row.right - s(66),
+            bottom: row.bottom,
         };
         c.draw_text(
-            ui.hfont_small,
-            col,
-            lbl,
-            chip_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            ui.hfont_body,
+            if batt_en {
+                COL_ON_SURFACE
+            } else {
+                COL_ON_SURFACE.with_alpha(97)
+            },
+            "Battery charge limit (80%)",
+            row_label_rc(l.row_battery),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-    }
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE,
+            "Power-off USB charging",
+            l.row_usb_label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_small,
+            if usb_on {
+                COL_ON_SURFACE_VARIANT
+            } else {
+                COL_ON_SURFACE.with_alpha(97)
+            },
+            "Cutoff battery",
+            l.usb_sub_label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        for (pct, chip_rc, tw) in usb_chips {
+            let lbl = match pct {
+                10 => "10%",
+                20 => "20%",
+                _ => "30%",
+            };
+            let sel = usb_on && usb_cutoff == pct;
+            let col = if !usb_on {
+                COL_ON_SURFACE.with_alpha(97)
+            } else if sel {
+                COL_ON_SECONDARY_CONTAINER
+            } else {
+                COL_ON_SURFACE_VARIANT
+            };
+            let tx_rc = if sel {
+                let ck_pad = s(12);
+                let group_w = ck_pad + tw;
+                let gx = (chip_rc.left + chip_rc.right - group_w) / 2 + ck_pad;
+                RECT {
+                    left: gx,
+                    top: chip_rc.top,
+                    right: chip_rc.right,
+                    bottom: chip_rc.bottom,
+                }
+            } else {
+                chip_rc
+            };
+            c.draw_text(
+                ui.hfont_small,
+                col,
+                lbl,
+                tx_rc,
+                if sel { DT_LEFT } else { DT_CENTER } | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE,
+            "Boot animation & sound",
+            row_label_rc(l.row_boot),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE,
+            "Keyboard backlight 30s",
+            row_label_rc(l.row_kb30),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE,
+            "Sticky Keys",
+            row_label_rc(l.row_sticky),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
 
-    c.draw_text(
-        ui.hfont_section,
-        COL_ON_SURFACE,
-        "Device settings",
-        l.settings_title,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    let row_label_rc = |row: RECT| RECT {
-        left: row.left + s(10),
-        top: row.top,
-        right: row.right - s(66),
-        bottom: row.bottom,
-    };
-    c.draw_text(
-        ui.hfont_body,
-        if batt_en {
+        c.draw_text(
+            ui.hfont_body,
+            COL_ON_SURFACE,
+            "Boot logo",
+            l.boot_logo_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        c.draw_text(
+            ui.hfont_small,
+            COL_ON_SURFACE_VARIANT,
+            "JPEG/GIF · 1024 × 640 max · <35 MB",
+            l.boot_logo_hint,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let boot_button_fg = if boot_logo_enabled {
             COL_ON_SURFACE
         } else {
             COL_ON_SURFACE.with_alpha(97)
-        },
-        "Battery charge limit (80%)",
-        row_label_rc(l.row_battery),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_body,
-        COL_ON_SURFACE,
-        "Power-off USB charging",
-        l.row_usb_label,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_small,
-        if usb_on {
-            COL_ON_SURFACE_VARIANT
-        } else {
-            COL_ON_SURFACE.with_alpha(97)
-        },
-        "Cutoff battery",
-        l.usb_sub_label,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    for (pct, chip_rc, tw) in usb_chips {
-        let lbl = match pct {
-            10 => "10%",
-            20 => "20%",
-            _ => "30%",
         };
-        let sel = usb_on && usb_cutoff == pct;
-        let col = if !usb_on {
-            COL_ON_SURFACE.with_alpha(97)
-        } else if sel {
-            COL_ON_SECONDARY_CONTAINER
-        } else {
-            COL_ON_SURFACE_VARIANT
-        };
-        let tx_rc = if sel {
-            let ck_pad = s(12);
-            let group_w = ck_pad + tw;
-            let gx = (chip_rc.left + chip_rc.right - group_w) / 2 + ck_pad;
-            RECT {
-                left: gx,
-                top: chip_rc.top,
-                right: chip_rc.right,
-                bottom: chip_rc.bottom,
-            }
-        } else {
-            chip_rc
-        };
+        for (label, rc) in [
+            ("Choose…", l.btn_choose_boot_logo),
+            ("Restore", l.btn_restore_boot_logo),
+        ] {
+            c.draw_text(
+                ui.hfont_label,
+                boot_button_fg,
+                label,
+                rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        c.draw_text(
+            ui.hfont_section,
+            COL_ON_SURFACE,
+            "GPU mode",
+            l.gpu_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
         c.draw_text(
             ui.hfont_small,
-            col,
-            lbl,
-            tx_rc,
-            if sel { DT_LEFT } else { DT_CENTER } | DT_VCENTER | DT_SINGLELINE,
+            COL_ON_SURFACE_VARIANT,
+            "Restart required",
+            l.gpu_hint,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
+        draw_segmented_labels(c, ui.hfont_label, &gpu_items, &gpu_w, s(14));
     }
-    c.draw_text(
-        ui.hfont_body,
-        COL_ON_SURFACE,
-        "Boot animation & sound",
-        row_label_rc(l.row_boot),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_body,
-        COL_ON_SURFACE,
-        "Keyboard backlight 30s",
-        row_label_rc(l.row_kb30),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_body,
-        COL_ON_SURFACE,
-        "Sticky Keys",
-        row_label_rc(l.row_sticky),
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    c.draw_text(
-        ui.hfont_section,
-        COL_ON_SURFACE,
-        "GPU mode",
-        l.gpu_title,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    c.draw_text(
-        ui.hfont_small,
-        COL_ON_SURFACE_VARIANT,
-        "Restart required",
-        l.gpu_hint,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-    );
-    draw_segmented_labels(c, ui.hfont_label, &gpu_items, &gpu_w, s(14));
 
     let foot_col = if ui.ui_snapshot.last_error.is_some() {
         COL_TERTIARY
