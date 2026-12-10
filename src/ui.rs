@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowRect, HICON, HTCLIENT,
+    GetWindowRect, HICON, HTCLIENT, HWND_TOP,
     ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON, IsIconic,
     IsWindowVisible, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MB_ICONQUESTION,
     MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_DEFBUTTON2, MB_ICONERROR, MB_OK, MessageBoxW, PBT_APMPOWERSTATUSCHANGE,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SWP_NOSIZE, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
@@ -1632,7 +1632,18 @@ unsafe fn show_and_position_window(hwnd: HWND) {
     } else {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
-    let _ = SetForegroundWindow(hwnd);
+    if !SetForegroundWindow(hwnd).as_bool() {
+        // Windows may deny keyboard focus to a background hotkey handler.
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 unsafe fn apply_dark_dwm(hwnd: HWND) {
