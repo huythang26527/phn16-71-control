@@ -21,6 +21,10 @@ Use `.\scripts\build-release.ps1 -OutputDirectory <new-directory>` to build a ZI
 
 The installer uses `Program Files\PredatorLite` and follows the Windows PowerShell execution policy. To run the installed application with administrator privileges at sign-in, explicitly run `Install.ps1 -EnableAutostart` from an elevated PowerShell. You can remove that task with the installed `autostart-task.ps1 -Uninstall` helper. Use the portable copy from a folder you control if you prefer to start it manually.
 
+**Use one controller at a time.** Acer PredatorSense and PHN16-71 Control manage the same fan, performance, and keyboard lighting settings. If both run, including in the background, either can overwrite changes made by the other. The release includes `disable-predatorsense.ps1` and `restore-predatorsense.ps1` for switching between the utilities.
+
+When updating PHN16-71 Control, replace your existing copy in place and keep a single startup entry.
+
 ## Compatibility and licensing
 
 See the [hardware notes](docs/wmi_protocol.md) for supported settings and protocol attribution. The project is licensed under the [MIT License](LICENSE).
